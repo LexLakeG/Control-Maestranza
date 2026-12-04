@@ -2459,22 +2459,22 @@
         // ════════════════════════════════════════════════════════
         // 🗄️  CARGA DE DATOS DESDE SUPABASE
         // ════════════════════════════════════════════════════════
-        async function loadAllTimeEntries() {
+        async function loadAllRows(table, columns = '*', orderColumns = ['id']) {
             const pageSize = 500;
-            const allEntries = [];
+            const allRows = [];
+            const sortColumns = Array.isArray(orderColumns) ? orderColumns : [orderColumns];
 
             for (let from = 0; ; from += pageSize) {
-                const { data, error } = await db.from('time_entries')
-                    .select('*')
-                    .order('created_at', { ascending: true })
-                    .order('id', { ascending: true })
-                    .range(from, from + pageSize - 1);
+                let query = db.from(table).select(columns);
+                sortColumns.forEach(column => { query = query.order(column, { ascending: true }); });
+                if (!sortColumns.includes('id')) query = query.order('id', { ascending: true });
+                const { data, error } = await query.range(from, from + pageSize - 1);
 
                 if (error) return { data: null, error };
-                if (!data) return { data: null, error: new Error('Supabase no devolvió los registros de HH.') };
+                if (!data) return { data: null, error: new Error(`Supabase no devolvió los registros de ${table}.`) };
 
-                allEntries.push(...data);
-                if (data.length < pageSize) return { data: allEntries, error: null };
+                allRows.push(...data);
+                if (data.length < pageSize) return { data: allRows, error: null };
             }
         }
 
@@ -2492,17 +2492,17 @@
                 { data: hhIndirectas, error: e10 },
                 { data: projectFamilies, error: e11 },
             ] = await Promise.all([
-                db.from('projects').select('*').order('created_at'),
-                db.from('workers').select('*').order('created_at'),
-                db.from('elements').select('*').order('created_at'),
-                db.from('parts').select('*').order('created_at'),
-                db.from('tasks').select('*, task_workers(worker_id)').order('created_at'),
-                loadAllTimeEntries(),
-                db.from('inspections').select('*').order('created_at'),
-                db.from('etapas_maestras').select('*').order('orden'),
-                db.from('proyecto_etapas').select('*'),
-                db.from('hh_indirectas').select('*').order('anio,mes'),
-                db.from('project_families').select('*').order('name'),
+                loadAllRows('projects', '*', 'created_at'),
+                loadAllRows('workers', '*', 'created_at'),
+                loadAllRows('elements', '*', 'created_at'),
+                loadAllRows('parts', '*', 'created_at'),
+                loadAllRows('tasks', '*, task_workers(worker_id)', 'created_at'),
+                loadAllRows('time_entries', '*', 'created_at'),
+                loadAllRows('inspections', '*', 'created_at'),
+                loadAllRows('etapas_maestras', '*', 'orden'),
+                loadAllRows('proyecto_etapas'),
+                loadAllRows('hh_indirectas', '*', ['anio', 'mes']),
+                loadAllRows('project_families', '*', 'name'),
             ]);
             const errors = [e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11].filter(Boolean);
             if (errors.length) {
@@ -2627,14 +2627,6 @@
             if (!elementIds.length) return;
             const { error } = await db.from('parts').delete().in('element_id', elementIds);
             if (error) console.error('Error deleting parts by elements:', error);
-        }
-        async function dbDeletePartsByIds(ids) {
-            if (!ids.length) return;
-            const CHUNK = 500;
-            for (let i = 0; i < ids.length; i += CHUNK) {
-                const { error } = await db.from('parts').delete().in('id', ids.slice(i, i + CHUNK));
-                if (error) console.error('Error bulk-deleting parts:', error);
-            }
         }
         // Función para eliminar duplicados de un array basado en campos clave
         function removeDuplicates(array, keyFields) {
@@ -2808,6 +2800,38 @@
             const { data, error } = await db.from('time_entries').insert({ id: entry.id, task_id: entry.taskId, worker_id: entry.workerId, project_id: entry.projectId, work_date: entry.work_date, hh: entry.hh, is_rework: entry.is_rework || false, validated: true }).select().single();
             if (error) { console.error('Error inserting time entry:', error); throw error; }
             return norm.timeEntry(data);
+        }
+        async function dbSaveTaskTimeEntries(entries) {
+            if (!entries.length) return [];
+
+            const taskId = entries[0].taskId;
+            if (entries.some(entry => entry.taskId !== taskId)) {
+                throw new Error('Los registros de HH deben pertenecer a una sola tarea.');
+            }
+
+            const { data: existingEntries, error: lookupError } = await db.from('time_entries')
+                .select('id, worker_id')
+                .eq('task_id', taskId);
+            if (lookupError) throw lookupError;
+
+            const existingIdByWorker = new Map();
+            (existingEntries || []).forEach(entry => {
+                if (!existingIdByWorker.has(entry.worker_id)) existingIdByWorker.set(entry.worker_id, entry.id);
+            });
+
+            const rows = entries.map(entry => ({
+                id: existingIdByWorker.get(entry.workerId) || entry.id,
+                task_id: entry.taskId,
+                worker_id: entry.workerId,
+                project_id: entry.projectId,
+                work_date: entry.work_date,
+                hh: entry.hh,
+                is_rework: entry.is_rework || false,
+                validated: true
+            }));
+            const { data, error } = await db.from('time_entries').upsert(rows, { onConflict: 'id' }).select();
+            if (error) throw error;
+            return (data || []).map(norm.timeEntry);
         }
 
         // --- Trabajadores ---
@@ -3282,21 +3306,25 @@
                     // 1. Eliminar time_entries asociados a las tareas
                     const taskIdsToRemove = associatedTasks.map(t => t.id);
                     if (taskIdsToRemove.length > 0) {
-                        await db.from('time_entries').delete().in('task_id', taskIdsToRemove);
+                        const { error } = await db.from('time_entries').delete().in('task_id', taskIdsToRemove);
+                        if (error) throw error;
                     }
 
                     // 2. Eliminar task_workers asociados
                     if (taskIdsToRemove.length > 0) {
-                        await db.from('task_workers').delete().in('task_id', taskIdsToRemove);
+                        const { error } = await db.from('task_workers').delete().in('task_id', taskIdsToRemove);
+                        if (error) throw error;
                     }
 
                     // 3. Eliminar tareas
                     if (taskIdsToRemove.length > 0) {
-                        await db.from('tasks').delete().in('id', taskIdsToRemove);
+                        const { error } = await db.from('tasks').delete().in('id', taskIdsToRemove);
+                        if (error) throw error;
                     }
 
                     // 4. Eliminar partes
-                    await db.from('parts').delete().eq('element_id', elementId);
+                    const { error: partsError } = await db.from('parts').delete().eq('element_id', elementId);
+                    if (partsError) throw partsError;
 
                     // 5. Eliminar elemento
                     await dbDeleteElement(elementId);
@@ -3733,7 +3761,6 @@
             // 1. Preparar arrays masivos de elementos
             const elementsToUpsert = [];
             const partsToUpsert = [];
-            const partIdsToDelete = [];
             const elementIdsToDelete = [];
 
             for (const [mark, newEl] of parsedElementsMap) {
@@ -3754,12 +3781,6 @@
                     partsToUpsert.push(partObj);
                 }
 
-                // Partes a eliminar
-                for (const [pc, ep] of existingPartsMap) {
-                    if (!newParts.find(p => p.partCode === pc)) {
-                        partIdsToDelete.push(ep.id);
-                    }
-                }
             }
 
             // ⚠️ MEJORA 5: El CSV NUNCA elimina elementos ni partes.
@@ -3785,11 +3806,6 @@
                     else state.parts.push(savedPart);
                 });
 
-                // Partes eliminadas del CSV se eliminan también del sistema
-                if (partIdsToDelete.length > 0) {
-                    await dbDeletePartsByIds(partIdsToDelete);
-                    state.parts = state.parts.filter(p => !partIdsToDelete.includes(p.id));
-                }
                 // ✅ NO se eliminan elementos que desaparecen del CSV
             } catch (err) {
                 console.error('Error en carga masiva:', err);
@@ -4357,19 +4373,25 @@
         window.confirmCloseTask = async () => {
             if (!taskToCloseId) return;
             const task = state.tasks.find(t => t.id === taskToCloseId);
+            if (!task) { alert('No se encontró la tarea que se intenta cerrar.'); return; }
+            if (!task.workerIds?.length) { alert('No se puede cerrar una tarea sin trabajadores asignados.'); return; }
             const inputs = document.querySelectorAll('.worker-hh-input');
             const missingWorkers = [];
             inputs.forEach(input => { const hh = parseFloat(input.value); const worker = state.workers.find(w => w.id === input.dataset.workerId); if (!hh || hh <= 0) missingWorkers.push(worker ? worker.name : 'Trabajador desconocido'); });
             if (missingWorkers.length > 0) { alert(`⚠️ No se puede cerrar la tarea.\n\nDebe ingresar las HH de todos los trabajadores asignados.\n\nFalta ingresar HH para:\n• ${missingWorkers.join('\n• ')}`); return; }
             const selectedDate = document.getElementById('close-task-date')?.value || new Date().toISOString().split('T')[0];
             try {
-                for (const input of inputs) {
+                const entries = Array.from(inputs, input => {
                     const hh = parseFloat(input.value);
                     const isReworkTask = Boolean(task.isRework || task.process === 'Retrabajo' || /-R-\d{2}/.test(task.code));
-                    const entry = { id: crypto.randomUUID(), taskId: task.id, workerId: input.dataset.workerId, projectId: task.projectId, work_date: selectedDate, hh, is_rework: isReworkTask, validated: true };
-                    const saved = await dbInsertTimeEntry(entry);
-                    state.timeEntries.push(saved);
-                }
+                    return { id: crypto.randomUUID(), taskId: task.id, workerId: input.dataset.workerId, projectId: task.projectId, work_date: selectedDate, hh, is_rework: isReworkTask, validated: true };
+                });
+                const savedEntries = await dbSaveTaskTimeEntries(entries);
+                savedEntries.forEach(saved => {
+                    const existingIndex = state.timeEntries.findIndex(entry => entry.id === saved.id);
+                    if (existingIndex >= 0) state.timeEntries[existingIndex] = saved;
+                    else state.timeEntries.push(saved);
+                });
                 await dbUpdateTaskStatus(task.id, 'Terminada');
                 task.status = 'Terminada';
                 // MEJORA 7: Recalcular y actualizar estado del elemento en DB
@@ -4630,11 +4652,13 @@
             const formEl = e.currentTarget;
             const form = new FormData(formEl);
             const newWorker = { id: crypto.randomUUID(), rrhhCode: form.get("rrhhCode"), name: form.get("name"), role: form.get("role"), active: true };
-            try { const saved = await dbInsertWorker(newWorker); state.workers.push(saved); formEl.reset(); closeWorkerModal(); renderAll(); } catch (err) { }
+            try { const saved = await dbInsertWorker(newWorker); state.workers.push(saved); formEl.reset(); closeWorkerModal(); renderAll(); }
+            catch (err) { alert('Error al agregar trabajador: ' + err.message); }
         });
         window.toggleWorker = async (id) => {
             const w = state.workers.find(w => w.id === id); if (!w) return;
-            try { await dbToggleWorker(id, !w.active); w.active = !w.active; renderAll(); } catch (err) { }
+            try { await dbToggleWorker(id, !w.active); w.active = !w.active; renderAll(); }
+            catch (err) { alert('Error al actualizar trabajador: ' + err.message); }
         };
 
         window.openEditWorkerModal = (id) => {
@@ -4678,12 +4702,12 @@
                 const w = state.workers.find(w => w.id === id);
                 if (w) { Object.assign(w, updates); }
                 closeEditWorkerModal(); renderAll();
-            } catch (err) { }
+            } catch (err) { alert('Error al guardar trabajador: ' + err.message); }
         });
 
         window.deleteWorker = async (id) => {
-            if (currentRole !== 'Admin' && currentRole !== 'Supervisor') { 
-                alert('⛔ Solo Admin o Supervisor puede eliminar trabajadores.'); 
+            if (!canDelete()) {
+                alert('⛔ Solo Admin puede eliminar trabajadores.');
                 return; 
             }
             const w = state.workers.find(w => w.id === id);
@@ -4709,12 +4733,15 @@
             if (confirm(`¿Seguro que deseas eliminar definitivamente al trabajador "${w.name}"?\nEsta acción no se puede deshacer.`)) {
                 try {
                     // Desvincular de posibles tareas asignadas sin horas
-                    await db.from('task_workers').delete().eq('worker_id', id);
+                    const { error: relationsError } = await db.from('task_workers').delete().eq('worker_id', id);
+                    if (relationsError) throw relationsError;
                     await dbDeleteWorker(id);
                     state.workers = state.workers.filter(w => w.id !== id);
                     renderAll();
                     alert(`✅ Trabajador "${w.name}" eliminado correctamente.`);
-                } catch (err) { }
+                } catch (err) {
+                    alert('Error al eliminar trabajador: ' + err.message);
+                }
             }
         };
 
@@ -6478,6 +6505,10 @@
                 alert('Ninguna de las tareas seleccionadas está activa.');
                 return;
             }
+            if (tasks.some(task => !task.workerIds?.length)) {
+                alert('No se puede cerrar en bloque: todas las tareas deben tener trabajadores asignados.');
+                return;
+            }
 
             const today = new Date().toISOString().split('T')[0];
 
@@ -6629,9 +6660,8 @@
                     const task = state.tasks.find(t => t.id === taskId);
                     if (!task) continue;
 
-                    // 1. Insertar time_entries para cada trabajador
-                    for (const we of workerEntries) {
-                        const entry = {
+                    // Guardar juntos los registros de HH de esta tarea para evitar duplicados al reintentar.
+                    const entries = workerEntries.map(we => ({
                             id: crypto.randomUUID(),
                             taskId: task.id,
                             workerId: we.workerId,
@@ -6640,10 +6670,13 @@
                             hh: we.hh,
                             is_rework: Boolean(task.isRework || task.process === 'Retrabajo' || /-R-\d{2}/.test(task.code)),
                             validated: true
-                        };
-                        const saved = await dbInsertTimeEntry(entry);
-                        state.timeEntries.push(saved);
-                    }
+                        }));
+                    const savedEntries = await dbSaveTaskTimeEntries(entries);
+                    savedEntries.forEach(saved => {
+                        const existingIndex = state.timeEntries.findIndex(entry => entry.id === saved.id);
+                        if (existingIndex >= 0) state.timeEntries[existingIndex] = saved;
+                        else state.timeEntries.push(saved);
+                    });
 
                     // 2. Actualizar estado de la tarea en Supabase
                     await dbUpdateTaskStatus(task.id, 'Terminada');
@@ -6931,7 +6964,7 @@
                 <div style="display:flex;gap:4px;">
                     <button onclick="openEditWorkerModal('${w.id}')" style="padding:3px 8px;font-size:11px;border-color:var(--info);color:var(--info);background:transparent;" title="Editar">✏️ Editar</button>
                     <button onclick="toggleWorker('${w.id}')" style="padding:3px 8px;font-size:11px;border-color:var(--line);color:var(--primary);background:transparent;" title="Desactivar/Reactivar">${w.active ? '❌ Desactivar' : '✅ Reactivar'}</button>
-                    <button onclick="deleteWorker('${w.id}')" style="padding:3px 8px;font-size:11px;border-color:${hasHours ? '#fca5a5' : 'var(--danger)'};color:${hasHours ? '#ef4444' : 'var(--danger)'};background:transparent;" title="${hasHours ? 'Tiene horas registradas (Usa Desactivar)' : 'Eliminar'}">🗑️</button>
+                    ${canDelete() ? `<button onclick="deleteWorker('${w.id}')" style="padding:3px 8px;font-size:11px;border-color:${hasHours ? '#fca5a5' : 'var(--danger)'};color:${hasHours ? '#ef4444' : 'var(--danger)'};background:transparent;" title="${hasHours ? 'Tiene horas registradas (Usa Desactivar)' : 'Eliminar'}">🗑️</button>` : ''}
                 </div>
             ` : '<span style="color:var(--muted);font-size:12px;">—</span>';
                 return `<tr><td>${w.rrhhCode || '-'}</td><td><strong>${w.name}</strong></td><td>${w.role}</td><td>${catBadge}</td><td><span class="status ${w.active ? 'ok' : 'bad'}">${w.active ? 'Activo' : 'Inactivo'}</span></td><td>${actionBtns}</td></tr>`;
@@ -7071,7 +7104,7 @@
                             <div style="display:flex;gap:4px;">
                                 <button class="primary" onclick="openCloseModal('${task.id}')" style="padding:3px 6px;font-size:10px;" title="Cerrar tarea y registrar HH">Cerrar</button>
                                 <button onclick="openEditPrepTaskModal('${task.id}')" style="padding:3px 6px;font-size:10px;border-color:var(--info);color:var(--info);background:transparent;" title="Editar">✏️</button>
-                                <button onclick="deletePrepTask('${task.id}')" style="padding:3px 6px;font-size:10px;border-color:var(--danger);color:var(--danger);background:transparent;" title="Eliminar">🗑️</button>
+                                ${canDelete() ? `<button onclick="deletePrepTask('${task.id}')" style="padding:3px 6px;font-size:10px;border-color:var(--danger);color:var(--danger);background:transparent;" title="Eliminar">🗑️</button>` : ''}
                             </div>
                         </td>
                     </tr>`;
@@ -7617,6 +7650,10 @@
                 alert('Ninguna de las tareas seleccionadas está en estado "Activa".');
                 return;
             }
+            if (tasks.some(task => !task.workerIds?.length)) {
+                alert('No se puede cerrar en bloque: todas las tareas deben tener trabajadores asignados.');
+                return;
+            }
 
             const today = new Date().toISOString().split('T')[0];
 
@@ -7781,9 +7818,8 @@
                     const task = state.tasks.find(t => t.id === taskId);
                     if (!task) continue;
 
-                    // 1. Insertar time_entries para cada trabajador
-                    for (const we of workerEntries) {
-                        const entry = {
+                    // Guardar juntos los registros de HH de esta tarea para evitar duplicados al reintentar.
+                    const entries = workerEntries.map(we => ({
                             id: crypto.randomUUID(),
                             taskId: task.id,
                             workerId: we.workerId,
@@ -7792,10 +7828,13 @@
                             hh: we.hh,
                             is_rework: false,
                             validated: true
-                        };
-                        const saved = await dbInsertTimeEntry(entry);
-                        state.timeEntries.push(saved);
-                    }
+                        }));
+                    const savedEntries = await dbSaveTaskTimeEntries(entries);
+                    savedEntries.forEach(saved => {
+                        const existingIndex = state.timeEntries.findIndex(entry => entry.id === saved.id);
+                        if (existingIndex >= 0) state.timeEntries[existingIndex] = saved;
+                        else state.timeEntries.push(saved);
+                    });
 
                     // 2. Actualizar estado de la tarea en Supabase
                     await dbUpdateTaskStatus(task.id, 'Terminada');
@@ -8057,6 +8096,7 @@
         }
 
         window.deletePrepTask = async (taskId) => {
+            if (!canDelete()) { alert('⛔ Solo Admin puede eliminar tareas.'); return; }
             const task = state.tasks.find(t => t.id === taskId);
             if (!task) return;
 
@@ -8109,7 +8149,7 @@
                 ${workerEntries.map(te => `
                     <div style="display:flex;gap:8px;align-items:center;font-size:11px;margin-bottom:4px;">
                         <span style="color:var(--muted);">${te.work_date} · ${te.hh} HH</span>
-                        <button onclick="deleteTimeEntry('${te.id}')" style="padding:2px 6px;font-size:10px;border-color:var(--danger);color:var(--danger);background:transparent;margin-left:auto;">✕</button>
+                        ${canDelete() ? `<button onclick="deleteTimeEntry('${te.id}')" style="padding:2px 6px;font-size:10px;border-color:var(--danger);color:var(--danger);background:transparent;margin-left:auto;">✕</button>` : ''}
                     </div>
                 `).join('')}
             </div>`;
@@ -8260,9 +8300,11 @@
         }
 
         window.deleteTimeEntry = async (entryId) => {
+            if (!canDelete()) { alert('⛔ Solo Admin puede eliminar registros de HH.'); return; }
             if (confirm('¿Eliminar este registro de HH?')) {
                 try {
-                    await db.from('time_entries').delete().eq('id', entryId);
+                    const { error } = await db.from('time_entries').delete().eq('id', entryId);
+                    if (error) throw error;
                     state.timeEntries = state.timeEntries.filter(te => te.id !== entryId);
 
                     // Re-renderizar el modal
@@ -8277,13 +8319,15 @@
         };
 
         window.deleteClosedTask = async (taskId) => {
+            if (!canDelete()) { alert('⛔ Solo Admin puede eliminar tareas.'); return; }
             const task = state.tasks.find(t => t.id === taskId);
             if (!task) return;
 
             if (confirm(`¿Eliminar la tarea cerrada "${task.code}"?\n\n⚠️ Esto también eliminará todos los registros de HH asociados.\n\nEsta acción no se puede deshacer.`)) {
                 try {
                     // Eliminar time entries asociados
-                    await db.from('time_entries').delete().eq('task_id', taskId);
+                    const { error: entriesError } = await db.from('time_entries').delete().eq('task_id', taskId);
+                    if (entriesError) throw entriesError;
                     state.timeEntries = state.timeEntries.filter(te => te.taskId !== taskId);
 
                     // Eliminar tarea
@@ -8523,7 +8567,7 @@
                 <td style="font-size:11px;">${lastDate}</td>
                     <td style="display:flex;gap:4px;">
                     <button onclick="openEditClosedTaskModal('${task.id}')" style="padding:3px 6px;font-size:10px;border-color:var(--info);color:var(--info);background:transparent;" title="Editar">✏️</button>
-                    <button onclick="deleteClosedTask('${task.id}')" style="padding:3px 6px;font-size:10px;border-color:var(--danger);color:var(--danger);background:transparent;" title="Eliminar">🗑️</button>
+                    ${canDelete() ? `<button onclick="deleteClosedTask('${task.id}')" style="padding:3px 6px;font-size:10px;border-color:var(--danger);color:var(--danger);background:transparent;" title="Eliminar">🗑️</button>` : ''}
                     </td>
                 </tr>`;
             });
@@ -8548,7 +8592,7 @@
         // ════════════════════════════════════════════════════════
         async function renderUsersTable() {
             if (currentRole !== 'Admin') return;
-            const { data: roles, error } = await db.from('user_roles').select('user_id, role, display_name, created_at');
+            const { data: roles, error } = await loadAllRows('user_roles', 'user_id, role, display_name, created_at', 'created_at');
             if (error) { console.error('Error loading users:', error); return; }
             const tbody = document.getElementById('users-table');
             if (!tbody) return;
